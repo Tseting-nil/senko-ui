@@ -170,14 +170,16 @@ Window:AddThemeTab()   -- 內建主題頁（主題庫、壁紙、插件管理、
 | `Subtitle` | string | 主題名 · 標籤 | 標題下方小字 |
 | `Footer` | string / false | 跟隨主題 | 側欄底部文字：字串 = 固定（更換主題不變）；`false` = 隱藏菱形與文字；省略 = 顯示主題的 region |
 | `Theme` | string | `"Obsidian"` | 初始主題；插件主題需該插件已開啟 |
-| `ForceTheme` | bool | `false` | `true` 時忽略上次儲存的主題與啟動模式 |
+| `ForceTheme` | bool | `false` | `true` 時固定用 `Theme`，忽略上次儲存的主題與啟動模式（字號、壁紙等其他外觀仍沿用） |
 | `Size` | Vector2 / UDim2 | `640 × 430` | 視窗大小 |
 | `MinSize` | Vector2 | `500 × 330` | 拖曳縮放的最小尺寸 |
 | `ToggleKey` | KeyCode / string | `LeftAlt` | 顯示 / 隱藏介面；主題頁可改並存入 `settings.json` |
 | `Intro` | bool | `true` | 開場動畫 |
 | `FlatRender` | bool | `true` | 平面渲染：視窗內容直接原生渲染，避免 CanvasGroup 每幀重新合成導致捲動掉 FPS；縮小/還原仍用 CanvasGroup 淡入淡出。可用 `Window:SetFlatRender(bool)` 切換 |
 | `FontPercent` | number | `112` | 字號百分比（100–125） |
-| `SaveSettings` | bool | `true` | 是否讀寫 `SenkoUI/settings.json` |
+| `SaveSettings` | bool | `true` | 是否自動讀寫 `SenkoUI/settings.json`（主題、壁紙等外觀） |
+| `AutoLoadAppearance` | bool | `true` | `false` 時啟動不套用儲存的外觀，由腳本呼叫 `Window:LoadAppearance()`；之後的變更仍會自動儲存 |
+| `ConfigFolder` | string | – | 腳本專屬設定檔資料夾 `SenkoUI/configs/<ConfigFolder>/`，避免與其他腳本混用 |
 | `MobileButton` | bool | `true` | 觸控裝置顯示懸浮按鈕 |
 | `GuiName` | string | `"SenkoUI"` | ScreenGui 名稱 |
 | `Unique` | bool | `true` | 重新執行時刪除同名舊介面 |
@@ -196,7 +198,7 @@ Window:AddThemeTab()   -- 內建主題頁（主題庫、壁紙、插件管理、
 | 方法 | 說明 |
 |---|---|
 | `Window:AddTab(opts)` | 新增分頁。`opts`：`Title`、`Subtitle`、`Icon`（[Lucide](https://lucide.dev/icons/) 名稱如 `"settings"`、`rbxassetid://`、數字 ID 或單一文字）；也可直接傳字串 |
-| `Window:AddThemeTab(opts)` | 新增內建主題頁。`opts`：`Title`、`Subtitle`、`Icon`、`Configs`（`false` 時隱藏設定檔區塊） |
+| `Window:AddThemeTab(opts)` | 新增內建主題頁（主題庫、壁紙、插件管理、外觀、啟動、視窗）。`opts`：`Title`、`Subtitle`、`Icon`、`Configs`（`true` 時也放入腳本設定檔區塊，預設不放） |
 | `Window:SelectTab(tab 或索引)` | 切換分頁 |
 | `Window:SetTheme(key)` / `GetTheme()` | 切換主題（鍵名、中文名、英文名、別名皆可）/ 目前主題鍵名 |
 | `Window:SetFooter(text)` | 側欄底部文字：字串 = 固定；`false` = 隱藏；`nil` = 恢復跟隨主題 |
@@ -208,7 +210,9 @@ Window:AddThemeTab()   -- 內建主題頁（主題庫、壁紙、插件管理、
 | `Window:Minimize()` / `Restore()` / `Toggle()` | 最小化、還原、切換 |
 | `Window:ToggleMaximize()` | 最大化 / 還原大小 |
 | `Window:SetToggleKey(keycode)` | 更改切換鍵，寫入 `settings.json` |
-| `Window:SaveConfig(name)` / `LoadConfig(name)` / `ListConfigs()` | 設定檔（`SenkoUI/configs/<name>.json`） |
+| `Window:SaveAppearance()` / `LoadAppearance()` | 立即儲存 / 當場套用外觀（主題、壁紙、字號、動畫、語言、切換鍵），主題頁控件會同步；沒有檔案時 `LoadAppearance` 回傳 `false` |
+| `Window:SaveConfig(name)` / `LoadConfig(name)` / `ListConfigs()` | 腳本控件（設了 `Flag`）的設定檔：`SenkoUI/configs/[ConfigFolder/]<name>.json`，不含外觀 |
+| `Window:AddConfigSection(tab, opts)` | 在指定分頁加上設定檔區塊（名稱、清單、儲存、載入、重新整理），回傳區塊。`opts`：`Title`、`Caption` |
 | `Window:SetWallpaperEnabled(bool)` / `SetWallpaperStrength(0~1)` | 壁紙開關與強度 |
 | `Window:SetWallpaper(theme, bgUrl, charUrl)` | 執行時更換某主題的壁紙 |
 | `Window:Destroy()` | 淡出並移除介面、斷開所有連線 |
@@ -714,10 +718,27 @@ Window:AddThemeTab()                        -- 主題頁出現「插件管理」
 
 ## 設定檔與本機檔案
 
+外觀和腳本設定分開存放：
+
+| | 外觀 | 腳本設定 |
+|---|---|---|
+| 內容 | 主題、壁紙、字號、動畫、語言、切換鍵 | 腳本控件（設了 `Flag`） |
+| 位置 | `SenkoUI/settings.json` | `SenkoUI/configs/[ConfigFolder/]<名稱>.json` |
+| 儲存 | 在主題頁變更時自動儲存，或 `Window:SaveAppearance()` | 腳本製作者決定：`Window:SaveConfig(名稱)` |
+| 載入 | 啟動時自動載入，或 `AutoLoadAppearance = false` 後用 `Window:LoadAppearance()` | 腳本製作者決定：`Window:LoadConfig(名稱)` |
+| 介面 | 主題頁（`AddThemeTab`） | 預設沒有；用 `Window:AddConfigSection(分頁)` 放在自己的分頁 |
+
+```lua
+local Window = SenkoUI:CreateWindow({ Title = "我的腳本", ConfigFolder = "MyScript" })
+local Settings = Window:AddTab({ Title = "設定", Icon = "settings" })
+Window:AddConfigSection(Settings)   -- 只有腳本製作者放了才會出現
+Window:AddThemeTab()                -- 外觀自動儲存與載入，不包含腳本設定
+```
+
 ```
 SenkoUI/
-├─ settings.json        主題、啟動模式、字號、動畫、壁紙、語言
-├─ configs/<名稱>.json  Window:SaveConfig 儲存的控件值
+├─ settings.json        外觀：主題、啟動模式、字號、動畫、壁紙、語言、切換鍵
+├─ configs/             腳本設定：Window:SaveConfig 儲存的控件值（ConfigFolder 會多一層資料夾）
 ├─ plugins.json         插件管理的開關狀態
 ├─ plugin-index/        插件清單的離線快取
 ├─ plugins/             SenkoUI:LoadPluginFolder() 預設載入的 Lua 擴充資料夾

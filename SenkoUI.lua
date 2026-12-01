@@ -35,6 +35,31 @@ local SenkoUI = {
 }
 
 -- ============================================================
+-- 日誌轉義（避免寫入遊戲原生 Console 遭掃描）
+-- ============================================================
+if not getgenv().UI_Log then
+    getgenv().UI_LogBuffer = {}
+    getgenv().UI_Log = function(level, ...)
+        local parts = table.pack(...)
+        for i = 1, parts.n do
+            parts[i] = tostring(parts[i])
+        end
+        local line = { level = level, text = table.concat(parts, " "), at = os.date("%H:%M:%S") }
+        local buf = getgenv().UI_LogBuffer
+        buf[#buf + 1] = line
+        if #buf > 300 then
+            table.remove(buf, 1)
+        end
+        local sink = getgenv().UI_LogSink
+        if sink then
+            pcall(sink, line)
+        end
+    end
+end
+local print = function(...) getgenv().UI_Log("info", ...) end
+local warn = function(...) getgenv().UI_Log("warn", ...) end
+
+-- ============================================================
 -- 服務
 -- ============================================================
 local cloneref = cloneref or function(o) return o end
@@ -1341,12 +1366,9 @@ function Window:_settingsPath()
     return SenkoUI.Folder .. "/settings.json"
 end
 
-function Window:_saveSettings()
-    if not self._ready or not self.saveSettings then
-        return
-    end
-    FS.ensureFolder(SenkoUI.Folder)
-    FS.writeJson(self:_settingsPath(), {
+-- 外觀資料（主題、壁紙、字號、動畫、語言、切換鍵）；與腳本控件的設定檔（SaveConfig）分開存放
+function Window:_appearanceData()
+    return {
         theme = self.theme.key,
         startupMode = self.startupMode,
         startupTheme = self.startupTheme,
@@ -1358,7 +1380,71 @@ function Window:_saveSettings()
         particles = self.particlesEnabled,
         toggleKey = self.toggleKey and self.toggleKey.Name or nil,
         language = SenkoUI.Language,
-    })
+    }
+end
+
+function Window:_saveSettings()
+    if not self._ready or not self.saveSettings or self._loadingAppearance then
+        return
+    end
+    FS.ensureFolder(SenkoUI.Folder)
+    FS.writeJson(self:_settingsPath(), self:_appearanceData())
+end
+
+-- 立即儲存外觀（主題頁的變更平常會自動儲存；SaveSettings = false 時也能用這個手動存）
+function Window:SaveAppearance()
+    FS.ensureFolder(SenkoUI.Folder)
+    return FS.writeJson(self:_settingsPath(), self:_appearanceData())
+end
+
+-- 讀取已儲存的外觀並當場套用，主題頁的控件會跟著更新；沒有檔案時回傳 false
+-- 儲存的主題來自未開啟的插件時保留目前主題
+function Window:LoadAppearance()
+    local saved = FS.readJson(self:_settingsPath())
+    if type(saved) ~= "table" then
+        return false
+    end
+    self._loadingAppearance = true -- 套用途中不寫檔，避免蓋掉還沒套用的值
+    self.startupMode = tonumber(saved.startupMode) or self.startupMode
+    self.startupTheme = saved.startupTheme or self.startupTheme
+    if saved.animations ~= nil then
+        SenkoUI.Animations = saved.animations and true or false
+    end
+    if saved.wallMotion ~= nil then
+        self.wallMotion = saved.wallMotion and true or false
+    end
+    local fontPercent = tonumber(saved.fontPercent)
+    if fontPercent then
+        self:SetFontScale(fontPercent / 100)
+    end
+    if type(saved.toggleKey) == "string" then
+        self:SetToggleKey(saved.toggleKey)
+    end
+    local wallStrength = tonumber(saved.wallStrength)
+    if wallStrength then
+        self:SetWallpaperStrength(wallStrength)
+    end
+    if saved.particles ~= nil then
+        self.particlesEnabled = saved.particles and true or false
+        self:_buildParticles(self._wallSpec)
+    end
+    if saved.wallpaper ~= nil then
+        self:SetWallpaperEnabled(saved.wallpaper)
+    end
+    if findTheme(saved.theme) then
+        self:SetTheme(saved.theme)
+    end
+    self._loadingAppearance = false
+    if type(saved.language) == "string" and saved.language ~= SenkoUI.Language then
+        SenkoUI:SetLanguage(saved.language)
+    end
+    for _, sync in ipairs(self._appearanceSync) do
+        local ok, err = pcall(sync)
+        if not ok then
+            warn("[SenkoUI] 更新主題頁控件失敗：" .. tostring(err))
+        end
+    end
+    return true
 end
 
 -- ---------- 拖曳 ----------
@@ -1396,6 +1482,11 @@ function SenkoUI:CreateWindow(opts)
     local self = setmetatable({}, Window)
     self._binds, self._listeners, self._connections, self._texts = {}, {}, {}, {}
     self._langListeners = {}
+    self._appearanceSync = {} -- LoadAppearance 後更新主題頁控件
+    -- 腳本專屬設定檔資料夾：configs/<ConfigFolder>/，避免不同腳本的設定檔混在一起
+    if type(opts.ConfigFolder) == "string" and opts.ConfigFolder ~= "" then
+        self.configFolder = (opts.ConfigFolder:gsub('[\\/:%*%?"<>|]', "_"):gsub("^%.+", "_"))
+    end
     self.Tabs = {}
     self._keybinds = {}
     self._ready = false
@@ -1414,7 +1505,9 @@ function SenkoUI:CreateWindow(opts)
     self._onThemeChanged = opts.OnThemeChanged
 
     -- 讀取偏好設定並決定啟動主題
-    local settings = self.saveSettings and FS.readJson(SenkoUI.Folder .. "/settings.json") or nil
+    -- AutoLoadAppearance = false：不自動套用，由腳本呼叫 Window:LoadAppearance()
+    local settings = self.saveSettings and opts.AutoLoadAppearance ~= false
+        and FS.readJson(SenkoUI.Folder .. "/settings.json") or nil
     self.startupMode = 0
     self.startupTheme = opts.Theme or "Obsidian"
     local themeKey = opts.Theme or "Obsidian"
@@ -1460,10 +1553,12 @@ function SenkoUI:CreateWindow(opts)
             self._wallpapers[def.key] = spec
         end
     end
-    if settings and not opts.ForceTheme then
+    if settings then
         self.startupMode = tonumber(settings.startupMode) or 0
         self.startupTheme = settings.startupTheme or self.startupTheme
-        if self.startupMode == 2 then
+        if opts.ForceTheme then
+            themeKey = opts.Theme or themeKey -- 只固定主題，其他外觀仍沿用儲存的設定
+        elseif self.startupMode == 2 then
             local pool = {}
             for _, def in ipairs(THEMES) do
                 if def.character then
@@ -5581,8 +5676,15 @@ end
 -- ============================================================
 -- 設定檔
 -- ============================================================
+-- 腳本控件的設定檔由腳本製作者決定何時儲存 / 載入（SaveConfig / LoadConfig / AddConfigSection）
+-- 主題、壁紙等外觀不在這裡，見 SaveAppearance / LoadAppearance
+function Window:_configDir()
+    local dir = SenkoUI.Folder .. "/configs"
+    return self.configFolder and (dir .. "/" .. self.configFolder) or dir
+end
+
 function Window:_configPath(name)
-    return SenkoUI.Folder .. "/configs/" .. name .. ".json"
+    return self:_configDir() .. "/" .. name .. ".json"
 end
 
 function Window:SaveConfig(name)
@@ -5593,6 +5695,7 @@ function Window:SaveConfig(name)
     name = (name and name ~= "") and name or "default"
     FS.ensureFolder(SenkoUI.Folder)
     FS.ensureFolder(SenkoUI.Folder .. "/configs")
+    FS.ensureFolder(self:_configDir())
     local data = {}
     for flag, el in pairs(SenkoUI.Options) do
         if el._serialize then
@@ -5626,7 +5729,42 @@ function Window:LoadConfig(name)
 end
 
 function Window:ListConfigs()
-    return FS.list(SenkoUI.Folder .. "/configs")
+    return FS.list(self:_configDir())
+end
+
+-- 在腳本自己的分頁加上設定檔區塊（名稱、清單、儲存、載入、重新整理）；主題頁預設不包含
+function Window:AddConfigSection(tab, opts)
+    opts = opts or {}
+    local win = self
+    local cfg = tab:AddSection({ Title = opts.Title or "Config", Caption = opts.Caption or T("section.config") })
+    local nameInput = cfg:AddInput({ Title = T("cfg.name"), Placeholder = "default", Default = "" })
+    local listDrop = cfg:AddDropdown({ Title = T("cfg.list"), Options = win:ListConfigs(), Placeholder = T("cfg.empty") })
+    listDrop:OnChanged(function(v)
+        if v then
+            nameInput:Set(v, true)
+        end
+    end)
+    cfg:AddButton({
+        Title = T("cfg.save"),
+        Style = "Primary",
+        Callback = function()
+            win:SaveConfig(nameInput.Value)
+            listDrop:Refresh(win:ListConfigs(), true)
+        end,
+    })
+    cfg:AddButton({
+        Title = T("cfg.load"),
+        Callback = function()
+            win:LoadConfig(nameInput.Value)
+        end,
+    })
+    cfg:AddButton({
+        Title = T("cfg.refresh"),
+        Callback = function()
+            listDrop:Refresh(win:ListConfigs())
+        end,
+    })
+    return cfg
 end
 
 -- ============================================================
@@ -5874,12 +6012,13 @@ function Window:AddThemeTab(opts)
     end)
 
     -- 壁紙（載入的主題中有壁紙或粒子，或有插件清單可當場開啟時才顯示）
+    local wallShow, wallStrength, wallMotion, wallParticles
     if next(win._wallpapers) ~= nil or #SenkoUI:GetPluginCatalog() > 0 then
         local wallSec = tab:AddSection({ Title = "Wallpaper", Caption = T("section.wallpaper") })
         if not Assets.available then
             wallSec:AddLabel(T("wall.noSupport"))
         end
-        wallSec:AddToggle({
+        wallShow = wallSec:AddToggle({
             Title = T("wall.show"),
             Description = T("wall.showDesc"),
             Default = win.wallpaperEnabled,
@@ -5887,14 +6026,14 @@ function Window:AddThemeTab(opts)
                 win:SetWallpaperEnabled(v)
             end,
         })
-        wallSec:AddSlider({
+        wallStrength = wallSec:AddSlider({
             Title = T("wall.strength"),
             Min = 0, Max = 100, Default = math.floor(win.wallStrength * 100 + 0.5), Unit = "%",
             Callback = function(v)
                 win:SetWallpaperStrength(v / 100)
             end,
         })
-        wallSec:AddToggle({
+        wallMotion = wallSec:AddToggle({
             Title = T("wall.motion"),
             Description = T("wall.motionDesc"),
             Default = win.wallMotion,
@@ -5903,7 +6042,7 @@ function Window:AddThemeTab(opts)
                 win:_saveSettings()
             end,
         })
-        wallSec:AddToggle({
+        wallParticles = wallSec:AddToggle({
             Title = T("wall.particles"),
             Default = win.particlesEnabled,
             Callback = function(v)
@@ -6166,14 +6305,14 @@ function Window:AddThemeTab(opts)
 
     -- 外觀
     local look = tab:AddSection({ Title = "Appearance", Caption = T("section.appearance") })
-    look:AddSlider({
+    local fontSlider = look:AddSlider({
         Title = T("look.fontSize"),
         Min = 100, Max = 125, Default = math.floor(win.fontScale * 100 + 0.5), Unit = "%",
         Callback = function(v)
             win:SetFontScale(v / 100)
         end,
     })
-    look:AddToggle({
+    local animToggle = look:AddToggle({
         Title = T("look.animations"),
         Description = T("look.animationsDesc"),
         Default = SenkoUI.Animations,
@@ -6183,16 +6322,19 @@ function Window:AddThemeTab(opts)
         end,
     })
     local languages = SenkoUI:GetLanguages()
+    local langSegment
+    local nameOfLang = {}
     if #languages > 1 then
         local names, codeOf, current = {}, {}, nil
         for _, lang in ipairs(languages) do
             table.insert(names, lang.Name)
             codeOf[lang.Name] = lang.Code
+            nameOfLang[lang.Code] = lang.Name
             if lang.Code == SenkoUI.Language then
                 current = lang.Name
             end
         end
-        look:AddSegment({
+        langSegment = look:AddSegment({
             Title = T("look.language"),
             Options = names,
             Default = current or names[1],
@@ -6207,7 +6349,7 @@ function Window:AddThemeTab(opts)
     -- 啟動
     local boot = tab:AddSection({ Title = "Startup", Caption = T("section.startup") })
     local modeNames = { T("boot.follow"), T("boot.fixed"), T("boot.random") }
-    boot:AddSegment({
+    local bootSegment = boot:AddSegment({
         Title = T("boot.when"),
         Options = modeNames,
         Default = modeNames[win.startupMode + 1],
@@ -6225,41 +6367,14 @@ function Window:AddThemeTab(opts)
     })
     boot:AddLabel(T("boot.note"))
 
-    -- 設定檔
-    if opts.Configs ~= false then
-        local cfg = tab:AddSection({ Title = "Config", Caption = T("section.config") })
-        local nameInput = cfg:AddInput({ Title = T("cfg.name"), Placeholder = "default", Default = "" })
-        local listDrop = cfg:AddDropdown({ Title = T("cfg.list"), Options = win:ListConfigs(), Placeholder = T("cfg.empty") })
-        listDrop:OnChanged(function(v)
-            if v then
-                nameInput:Set(v, true)
-            end
-        end)
-        cfg:AddButton({
-            Title = T("cfg.save"),
-            Style = "Primary",
-            Callback = function()
-                win:SaveConfig(nameInput.Value)
-                listDrop:Refresh(win:ListConfigs(), true)
-            end,
-        })
-        cfg:AddButton({
-            Title = T("cfg.load"),
-            Callback = function()
-                win:LoadConfig(nameInput.Value)
-            end,
-        })
-        cfg:AddButton({
-            Title = T("cfg.refresh"),
-            Callback = function()
-                listDrop:Refresh(win:ListConfigs())
-            end,
-        })
+    -- 腳本設定檔預設不放在主題頁；要放回來可傳 Configs = true，或在自己的分頁呼叫 AddConfigSection
+    if opts.Configs == true then
+        win:AddConfigSection(tab)
     end
 
     -- 切換鍵
     local keys = tab:AddSection({ Title = "Window", Caption = T("section.window") })
-    keys:AddKeybind({
+    local keyBind = keys:AddKeybind({
         Title = T("keys.toggle"),
         Description = T("keys.toggleDesc"),
         Default = win.toggleKey,
@@ -6269,6 +6384,22 @@ function Window:AddThemeTab(opts)
             end
         end,
     })
+
+    table.insert(win._appearanceSync, function()
+        if wallShow then
+            wallShow:Set(win.wallpaperEnabled, true)
+            wallStrength:Set(math.floor(win.wallStrength * 100 + 0.5), true)
+            wallMotion:Set(win.wallMotion, true)
+            wallParticles:Set(win.particlesEnabled, true)
+        end
+        fontSlider:Set(math.floor(win.fontScale * 100 + 0.5), true)
+        animToggle:Set(SenkoUI.Animations, true)
+        if langSegment and nameOfLang[SenkoUI.Language] then
+            langSegment:Set(nameOfLang[SenkoUI.Language], true)
+        end
+        bootSegment:Set(modeNames[win.startupMode + 1], true)
+        keyBind:Set(win.toggleKey, true)
+    end)
 
     win._themeTab = tab
     fireHook("ThemeTabBuilt", win, tab)

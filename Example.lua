@@ -15,6 +15,7 @@ local Window = SenkoUI:CreateWindow({
     Title = "Senko UI",
     Theme = "Ganyu",            -- 沒開啟原神插件時自動退回曜石
     Footer = "Senko UI v1.0",   -- 側欄底部固定文字；false = 隱藏，不填 = 跟隨主題
+    ConfigFolder = "Example",   -- 這個腳本的設定檔放在 SenkoUI/configs/Example/，不與其他腳本混用
     ToggleKey = Enum.KeyCode.LeftAlt,
 })
 
@@ -240,20 +241,8 @@ end)
 -- 設定：設定檔與內建主題頁
 -- ============================================================
 local Config = Window:AddTab({ Title = "設定", Subtitle = "設定檔", Icon = "settings" })
-local Cfg = Config:AddSection({ Title = "Config", Caption = "設定檔" })
-
-Cfg:AddButton({
-    Title = "儲存設定",
-    Callback = function()
-        Window:SaveConfig("default")
-    end,
-})
-Cfg:AddButton({
-    Title = "載入設定",
-    Callback = function()
-        Window:LoadConfig("default")
-    end,
-})
+-- 腳本控件的設定檔由腳本決定放哪裡；主題、壁紙等外觀由主題頁自動儲存，不會混在這裡
+local Cfg = Window:AddConfigSection(Config)
 Cfg:AddParagraph({
     Title = "提示",
     Content = "所有設了 <b>Flag</b> 的控件都會一起儲存。目前共 " .. #Window:ListConfigs() .. " 份設定檔。",
